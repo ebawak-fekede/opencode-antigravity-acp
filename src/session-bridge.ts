@@ -446,6 +446,7 @@ export class SessionBridgeManager {
       ...this.usageHost,
       drainTurnPendingResources: (turn, message) => this.drainTurnPendingResources(turn, message),
       closeOpenBlocks: (turn) => this.closeOpenBlocks(turn),
+      settleBackgroundNativeToolsOnTurnEnd: (s, turn) => this.settleBackgroundNativeToolsOnTurnEnd(s, turn),
       finishUnconfirmedNativeTools: (turn) => this.finishUnconfirmedNativeTools(turn),
       emitPart: (turn, part) => this.emitPart(turn, part),
       detachController: (turn) => this.detachController(turn),
@@ -4774,6 +4775,49 @@ export class SessionBridgeManager {
    *   cleanup in subsequent OpenCode steps never emit an orphan `tool-result`
    *   (`Error: Tool result before call`).
    */
+  private emitBackgroundNativeToolResult(
+    turn: ActiveTurn,
+    toolCallId: string,
+    toolName: string,
+    backgroundCommand: boolean,
+    contextUsage?: JSONObject,
+  ): void {
+    this.emitPart(turn, {
+      type: "tool-result",
+      toolCallId,
+      toolName,
+      result: {
+        status: "running_in_background",
+        message: backgroundCommand
+          ? "Command is running in the background in ACP; its exit status is not yet known."
+          : "Background wait started in ACP; continues running across OpenCode steps.",
+      },
+      isError: false,
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...(contextUsage ? { contextUsage } : {}) } },
+    })
+  }
+
+  /**
+   * Settles backgrounded `run_command` calls and passive waits on normal
+   * `end_turn` so they are reported as `running_in_background` instead of
+   * falling through to `finishUnconfirmedNativeTools` with an error.
+   */
+  private settleBackgroundNativeToolsOnTurnEnd(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.activeNativeTools.size === 0) return
+    this.refreshBackgroundCommands(s, turn)
+    for (const [toolCallId, toolName] of [...turn.activeNativeTools]) {
+      const isBackground = Boolean(turn.backgroundCommands?.has(toolCallId))
+      if (!isBackground && !PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) continue
+      turn.activeNativeTools.delete(toolCallId)
+      turn.relayedUpdateIds.add(toolCallId)
+      const contextUsage = turn.toolContexts?.get(toolCallId)
+      turn.toolContexts?.delete(toolCallId)
+      turn.backgroundCommands?.delete(toolCallId)
+      turn.liveBackgroundNativeTools?.delete(toolCallId)
+      this.emitBackgroundNativeToolResult(turn, toolCallId, toolName, isBackground, contextUsage)
+    }
+  }
+
   private settleOpenNativeToolsBeforeStepClose(turn: ActiveTurn): void {
     if (turn.activeNativeTools.size === 0) return
     for (const [toolCallId, toolName] of [...turn.activeNativeTools]) {
@@ -4781,21 +4825,9 @@ export class SessionBridgeManager {
       turn.relayedUpdateIds.add(toolCallId)
       const contextUsage = turn.toolContexts?.get(toolCallId)
       turn.toolContexts?.delete(toolCallId)
-      const backgroundCommand = turn.backgroundCommands?.delete(toolCallId)
+      const backgroundCommand = Boolean(turn.backgroundCommands?.delete(toolCallId))
       if (backgroundCommand || PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) {
-        this.emitPart(turn, {
-          type: "tool-result",
-          toolCallId,
-          toolName,
-          result: {
-            status: "running_in_background",
-            message: backgroundCommand
-              ? "Command is running in the background in ACP; its exit status is not yet known."
-              : "Background wait started in ACP; continues running across OpenCode steps.",
-          },
-          isError: false,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...(contextUsage ? { contextUsage } : {}) } },
-        })
+        this.emitBackgroundNativeToolResult(turn, toolCallId, toolName, backgroundCommand, contextUsage)
       }
     }
     this.clearIdleTextFlushTimer(turn)
