@@ -316,6 +316,110 @@ describe("contextual toolFallback for finishUnconfirmedNativeTools", () => {
     expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
     await bridge.disposeAll()
   })
+
+  test("backgrounded run_command and passive wait in finalizeTurnStop on end_turn emit running_in_background", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory()
+    let detached = false
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+      readToolStep: (_sid, id) => (id === "call-bg-cmd" ? { background: detached } : undefined),
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "run background task" }] }],
+      headers: { "x-opencode-session-id": "ses-bg-end-turn" },
+    } as any)
+
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    const h = handles[0]
+    const sid = h.promptCalls[0].sid
+
+    h.emitUpdate(sid, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call-bg-cmd",
+      name: "run_command",
+      status: "in_progress",
+      rawInput: { CommandLine: "sleep 60", WaitMsBeforeAsync: 500 },
+    })
+    h.emitUpdate(sid, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call-bg-wait",
+      name: "schedule",
+      status: "in_progress",
+      rawInput: { DurationSeconds: 30, Prompt: "check" },
+    })
+    // Command transitions to background before end_turn without another ACP update.
+    detached = true
+    h.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+
+    const parts = await readerPromise
+    expect(parts.find((p) => p.type === "tool-result" && p.toolCallId === "call-bg-cmd")).toMatchObject({
+      toolCallId: "call-bg-cmd",
+      toolName: "bash",
+      isError: false,
+      result: {
+        status: "running_in_background",
+        message: "Command is running in the background in ACP; its exit status is not yet known.",
+      },
+    })
+    expect(parts.find((p) => p.type === "tool-result" && p.toolCallId === "call-bg-wait")).toMatchObject({
+      toolCallId: "call-bg-wait",
+      toolName: "acp_schedule",
+      isError: false,
+      result: {
+        status: "running_in_background",
+        message: "Background wait started in ACP; continues running across OpenCode steps.",
+      },
+    })
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    await bridge.disposeAll()
+  })
+
+  test("backgrounded run_command still reports unknown error if turn ends with cancelled instead of end_turn", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+      readToolStep: (_sid, id) => (id === "call-bg-cancelled" ? { background: true } : undefined),
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "cancel bg task" }] }],
+      headers: { "x-opencode-session-id": "ses-bg-cancelled" },
+    } as any)
+
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    const h = handles[0]
+    const sid = h.promptCalls[0].sid
+
+    h.emitUpdate(sid, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call-bg-cancelled",
+      name: "run_command",
+      status: "in_progress",
+      rawInput: { CommandLine: "sleep 60" },
+    })
+    h.promptCalls[0].settle.resolve({ stopReason: "cancelled" })
+
+    const parts = await readerPromise
+    expect(parts.find((p) => p.type === "tool-result" && p.toolCallId === "call-bg-cancelled")).toMatchObject({
+      toolCallId: "call-bg-cancelled",
+      toolName: "bash",
+      isError: true,
+      result: {
+        status: "unknown",
+        message: "ACP did not report a final status for this tool call.",
+      },
+    })
+    await bridge.disposeAll()
+  })
 })
 
 describe("bounded 1x auto-continuation on transient NOT_FOUND (code 404)", () => {

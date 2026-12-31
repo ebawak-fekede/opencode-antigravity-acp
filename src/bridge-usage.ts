@@ -48,6 +48,7 @@ export interface BridgeUsageHost {
 export interface FinalizeTurnStopHost extends BridgeUsageHost {
   readonly drainTurnPendingResources: (turn: ActiveTurn, message: string) => void
   readonly closeOpenBlocks: (turn: ActiveTurn) => void
+  readonly settleBackgroundNativeToolsOnTurnEnd: (s: BridgeSession, turn: ActiveTurn) => void
   readonly finishUnconfirmedNativeTools: (turn: ActiveTurn) => void
   readonly emitPart: (turn: ActiveTurn, part: LanguageModelV3StreamPart) => void
   readonly detachController: (
@@ -643,6 +644,9 @@ export function finalizeTurnStop(
   host.drainTurnPendingResources(turn, "Turn ended before OpenCode tool dispatch.")
 
   host.closeOpenBlocks(turn)
+  if (turn.promptResult?.stopReason === "end_turn") {
+    host.settleBackgroundNativeToolsOnTurnEnd(s, turn)
+  }
   host.finishUnconfirmedNativeTools(turn)
 
   // If a deferred steer was armed and the prompt settled before this step
